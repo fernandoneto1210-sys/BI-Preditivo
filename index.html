@@ -598,6 +598,7 @@
                   <th>Ticket médio geral</th>
                   <th>Cobertura (restaurante-dias)</th>
                   <th>Variação vs ano anterior</th>
+                  <th>Dias da amostra</th>
                 </tr>
               </thead>
               <tbody id="analiseEventoTableBody">
@@ -5179,4 +5180,137 @@ function exportFiltered(){const chosen=exportRows();if(!chosen.length){status('N
 })();
 </script>
 
+<script id="event-analysis-report-fix-v78">
+/* Correção aditiva: relatório histórico visível, resiliente a falhas de gráficos e com amostras diárias auditáveis. */
+(function(){
+  'use strict';
+  const $=id=>document.getElementById(id);
+  const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const money=value=>typeof formatCurrency==='function'?formatCurrency(value):'R$ '+Number(value||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const num=value=>Number(value||0).toLocaleString('pt-BR',{maximumFractionDigits:2});
+  const dayLabel=value=>typeof formatDate==='function'?formatDate(value):new Date(value+'T12:00:00').toLocaleDateString('pt-BR');
+  let eventCharts={fat:null,ticket:null};
+
+  function statusBox(){
+    let box=$('analiseEventosStatus');
+    if(box)return box;
+    const controls=$('analiseEventoSelect')?.closest('.card');
+    if(!controls)return null;
+    box=document.createElement('div');box.id='analiseEventosStatus';box.className='alert d-none mt-2';box.setAttribute('role','status');box.setAttribute('aria-live','polite');
+    controls.appendChild(box);return box;
+  }
+  function setStatus(message,kind='info'){
+    const box=statusBox();if(!box)return;
+    box.className=`alert alert-${kind} mt-2 mb-0`;box.textContent=message;
+  }
+  function destroyCharts(){
+    for(const key of ['fat','ticket']){
+      try{if(eventCharts[key])eventCharts[key].destroy();}catch(_){/* A tabela continua disponível mesmo se o gráfico não puder ser destruído. */}
+      eventCharts[key]=null;
+    }
+  }
+  function buildRows(selectedKey,estabFilter){
+    const app=typeof state==='undefined'?{}:state;
+    const events=(app.eventos||[]).filter(e=>typeof eventAnalysisGroupKey==='function'&&eventAnalysisGroupKey(e)===selectedKey&&e.data).sort((a,b)=>String(a.data).localeCompare(String(b.data)));
+    const byYear=new Map();
+    for(const event of events){
+      const year=String(event.data||'').slice(0,4);
+      if(!/^\d{4}$/.test(year)||typeof eventAnalysisBounds!=='function')continue;
+      let bucket=byYear.get(year);if(!bucket){bucket={year:Number(year),events:[],eventDates:new Map()};byYear.set(year,bucket);}
+      bucket.events.push(event);
+      const bounds=eventAnalysisBounds(event);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(bounds.start)||!/^\d{4}-\d{2}-\d{2}$/.test(bounds.end)||bounds.start>bounds.end)continue;
+      for(let date=bounds.start;date<=bounds.end;date=eventAnalysisAddDays(date,1)){
+        if(!bucket.eventDates.has(date))bucket.eventDates.set(date,[]);
+        const list=bucket.eventDates.get(date);if(!list.some(x=>x.id===event.id))list.push(event);
+      }
+    }
+    const establishments=app.estabelecimentos||[];
+    const allIds=establishments.map(e=>String(e.id||'')).filter(Boolean);
+    const fatIndex=new Map(),ticketIndex=new Map();
+    (app.faturamentos||[]).forEach(row=>{
+      if(!row?.data||!row?.estabelecimentoId||(estabFilter&&row.estabelecimentoId!==estabFilter))return;
+      fatIndex.set(row.data+'|'+row.estabelecimentoId,row);
+    });
+    (app.indicadoresDiarios||[]).forEach(row=>{
+      if(!row?.data||!row?.estabelecimentoId||(estabFilter&&row.estabelecimentoId!==estabFilter))return;
+      ticketIndex.set(row.data+'|'+row.estabelecimentoId,row);
+    });
+    return [...byYear.values()].sort((a,b)=>a.year-b.year).map(bucket=>{
+      const daily=[];
+      for(const [date,dateEvents] of [...bucket.eventDates.entries()].sort((a,b)=>a[0].localeCompare(b[0]))){
+        const scopedIds=new Set(dateEvents.map(e=>String(e.estabelecimentoId||'').trim()).filter(Boolean));
+        const appliesToAll=dateEvents.some(e=>!String(e.estabelecimentoId||'').trim());
+        let ids=estabFilter?[estabFilter]:appliesToAll?allIds:[...scopedIds];
+        if(!ids.length&&!estabFilter)ids=allIds;
+        for(const id of ids){
+          if(!appliesToAll&&scopedIds.size&&!scopedIds.has(id))continue;
+          const f=fatIndex.get(date+'|'+id),t=ticketIndex.get(date+'|'+id);
+          let gross=null,net=null,cash=null,tickets=null;
+          if(f){gross=typeof parseCurrency==='function'?parseCurrency(f.faturamento):Number(f.faturamento)||0;try{net=Number(getFaturamentoLiquidoRegistro(f))||0;}catch(_){net=gross;}cash=gross-net;}
+          if(t)tickets=Number.parseInt(t.mesasRealizadas,10)||0;
+          const estab=establishments.find(x=>String(x.id)===String(id));
+          daily.push({date,id,establishment:estab?.nome||(typeof getEstabelecimentoName==='function'?getEstabelecimentoName(id):'')||id,events:dateEvents.map(e=>String(e.nome||'Evento')).filter((x,i,a)=>a.indexOf(x)===i),gross,net,cash,tickets,hasRevenue:!!f,hasTickets:!!t});
+        }
+      }
+      const revenueRows=daily.filter(x=>x.hasRevenue),ticketRows=daily.filter(x=>x.hasTickets);
+      const fatTotal=revenueRows.reduce((sum,x)=>sum+(Number(x.net)||0),0);
+      const mesasTotal=ticketRows.reduce((sum,x)=>sum+(Number(x.tickets)||0),0);
+      return {ano:bucket.year,eventos:bucket.events,datas:[...bucket.eventDates.keys()].sort(),daily,fatTotal,mesasTotal,tktMedio:mesasTotal>0?fatTotal/mesasTotal:null,fatCovered:revenueRows.length,mesaCovered:ticketRows.length,restaurantDays:daily.length};
+    });
+  }
+  function dailyDetail(row){
+    const rows=row.daily.map(d=>`<tr><td>${dayLabel(d.date)}</td><td>${esc(d.establishment)}</td><td>${esc(d.events.join(' + ')||'—')}</td><td>${d.hasRevenue?money(d.gross):'Sem registro'}</td><td>${d.hasRevenue?money(d.cash):'—'}</td><td>${d.hasRevenue?money(d.net):'Sem registro'}</td><td>${d.hasTickets?num(d.tickets):'Sem registro'}</td><td>${d.hasRevenue&&d.hasTickets&&d.tickets>0?money(d.net/d.tickets):'—'}</td><td>${d.hasRevenue&&d.hasTickets?'Financeiro + tickets':d.hasRevenue?'Só financeiro':d.hasTickets?'Só tickets':'Sem lançamento'}</td></tr>`).join('');
+    return `<details class="event-sample-details"><summary>Ver dias da amostra · ${row.daily.length} restaurante-dia(s)</summary><div class="small text-muted my-2">Cada data é contada uma vez por estabelecimento, mesmo quando há eventos sobrepostos. “Sem registro” não significa faturamento zero.</div><div class="table-responsive"><table class="table table-sm table-striped table-bordered align-middle"><thead><tr><th>Data</th><th>Estabelecimento</th><th>Evento(s)</th><th>Faturamento bruto</th><th>Ajuste líquido</th><th>Faturamento líquido</th><th>Mesas/tickets</th><th>Ticket médio do dia</th><th>Cobertura</th></tr></thead><tbody>${rows||'<tr><td colspan="9" class="text-muted">Nenhuma data aplicável nesta amostra.</td></tr>'}</tbody></table></div></details>`;
+  }
+  function drawCharts(rows,estabName){
+    destroyCharts();
+    const ChartCtor=window.Chart;
+    if(!ChartCtor)return 'A biblioteca de gráficos não carregou; os indicadores e as tabelas foram gerados normalmente.';
+    try{
+      const fatCanvas=$('analiseEventoFatChart'),ticketCanvas=$('analiseEventoTktChart');
+      if(!fatCanvas||!ticketCanvas)return 'Os espaços dos gráficos não foram encontrados; os indicadores e as tabelas continuam disponíveis.';
+      eventCharts.fat=new ChartCtor(fatCanvas.getContext('2d'),{type:'bar',data:{labels:rows.map(x=>x.ano),datasets:[{label:'Faturamento líquido — '+estabName,data:rows.map(x=>x.fatCovered?x.fatTotal:null),backgroundColor:'#16a085'}]},options:{responsive:true,maintainAspectRatio:false,scales:{y:{beginAtZero:true,ticks:{callback:value=>money(value)}}}}});
+      eventCharts.ticket=new ChartCtor(ticketCanvas.getContext('2d'),{type:'line',data:{labels:rows.map(x=>x.ano),datasets:[{label:'Mesas/tickets — '+estabName,data:rows.map(x=>x.mesaCovered?x.mesasTotal:null),borderColor:'#3498db',yAxisID:'y',tension:.1},{label:'Ticket médio — '+estabName,data:rows.map(x=>x.tktMedio),borderColor:'#e74c3c',yAxisID:'y1',tension:.1}]},options:{responsive:true,maintainAspectRatio:false,scales:{y:{type:'linear',display:true,position:'left',title:{display:true,text:'Mesas/tickets'}},y1:{type:'linear',display:true,position:'right',title:{display:true,text:'Ticket médio'},grid:{drawOnChartArea:false},ticks:{callback:value=>money(value)}}}}});
+      return '';
+    }catch(error){destroyCharts();return 'Os gráficos não puderam ser exibidos ('+(error?.message||'erro de renderização')+'); os resultados tabulares foram preservados.';}
+  }
+  function renderAnaliseEventoCorrigida(){
+    const select=$('analiseEventoSelect'),estabSelect=$('analiseEstabFilter'),body=$('analiseEventoTableBody'),kpis=$('analiseEventosKPIs');
+    if(!body||!kpis)return;
+    const selectedKey=select?.value||'',estabFilter=estabSelect?.value||'';
+    const estabName=estabFilter?(getEstabelecimentoName(estabFilter)||estabSelect?.selectedOptions?.[0]?.textContent||estabFilter):'Todos os estabelecimentos';
+    if(!selectedKey){destroyCharts();body.innerHTML='<tr><td colspan="10" class="text-center text-muted">Selecione um evento para análise.</td></tr>';kpis.innerHTML='<div class="col-12"><div class="card text-center text-muted">Selecione um evento e clique em “Gerar Relatório Visual”.</div></div>';setStatus('Escolha um evento para gerar a comparação histórica.','secondary');return;}
+    let rows;
+    try{rows=buildRows(selectedKey,estabFilter);}catch(error){destroyCharts();body.innerHTML='<tr><td colspan="10" class="text-center text-danger">Não foi possível calcular o relatório.</td></tr>';kpis.innerHTML='';setStatus('Falha ao montar a análise: '+(error?.message||error),'danger');console.error('Falha na análise comparativa de eventos:',error);return;}
+    if(!rows.length){destroyCharts();body.innerHTML='<tr><td colspan="10" class="text-center text-warning">Nenhuma ocorrência válida deste evento foi encontrada no cadastro.</td></tr>';kpis.innerHTML='<div class="col-12"><div class="card text-muted">Não há ocorrência cadastrada para esse evento/grupo.</div></div>';setStatus('O evento selecionado não possui ocorrências com datas válidas no estado carregado. Atualize a lista de eventos e tente novamente.','warning');return;}
+    let previous=null;
+    body.innerHTML=rows.map(row=>{
+      const variation=previous&&previous.fatCovered&&row.fatCovered?((row.fatTotal-previous.fatTotal)/Math.abs(previous.fatTotal))*100:null;
+      const variationText=variation===null?'—':variation>=0?`<span class="diff-positive">+${variation.toFixed(1)}%</span>`:`<span class="diff-negative">${variation.toFixed(1)}%</span>`;
+      const coverage=`Faturamento ${row.fatCovered}/${row.restaurantDays} · Mesas ${row.mesaCovered}/${row.restaurantDays}`;
+      const rangeStart=row.datas[0]||'',rangeEnd=row.datas.at(-1)||'';
+      const fat=row.fatCovered?money(row.fatTotal):'Sem registro';
+      const tables=row.mesaCovered?num(row.mesasTotal):'Sem registro';
+      const avg=row.tktMedio!==null?money(row.tktMedio):'—';
+      previous=row;
+      return `<tr><td>${row.ano}</td><td>${rangeStart?dayLabel(rangeStart):'—'}</td><td>${rangeEnd?dayLabel(rangeEnd):'—'}</td><td>${row.datas.length}</td><td>${fat}</td><td>${tables}</td><td>${avg}</td><td><small>${coverage}</small></td><td>${variationText}</td><td>${dailyDetail(row)}</td></tr>`;
+    }).join('');
+    const latest=rows.at(-1),eventNames=[...new Set(latest.eventos.map(e=>String(e.nome||'Evento'))) ].join(' + ');
+    const kpi=(title,value,note,accent='')=>`<div class="col-md-4"><div class="card text-center kpi-card" ${accent?`style="border-left-color:${accent};"`:''}><h5 class="card-title" style="font-size:.9em">${title}</h5><p class="h3 text-dark">${value}</p><small class="text-muted">${note}</small></div></div>`;
+    kpis.innerHTML=kpi(`Faturamento (${latest.ano})`,latest.fatCovered?money(latest.fatTotal):'Sem registro',`${esc(estabName)} · ${esc(eventNames)} · cobertura ${latest.fatCovered}/${latest.restaurantDays}`)+kpi(`Mesas/tickets (${latest.ano})`,latest.mesaCovered?num(latest.mesasTotal):'Sem registro',`Cobertura ${latest.mesaCovered}/${latest.restaurantDays} restaurante-dias`,'var(--accent)')+kpi(`Ticket médio (${latest.ano})`,latest.tktMedio!==null?money(latest.tktMedio):'—','Faturamento líquido ÷ tickets/mesas registrados','#9b59b6')+`<div class="col-12"><div class="alert alert-light border small mb-0">Períodos por ocorrência; datas sobrepostas são contadas uma vez por estabelecimento. A tabela inclui o detalhamento diário com valores líquidos, cobertura e linhas sem registro. Esta análise é descritiva e não altera o impacto esperado nem o motor de previsão.</div></div>`;
+    const chartWarning=drawCharts(rows,estabName);
+    const missing=rows.reduce((n,x)=>n+(x.fatCovered===0),0);
+    if(missing===rows.length)setStatus(`Relatório gerado para ${rows.length} ano(s), mas não encontrei faturamentos nas datas desses eventos para ${estabName}. Confira o filtro e as datas disponíveis na base.`,'warning');
+    else if(chartWarning)setStatus(`Relatório gerado: ${rows.length} ano(s) · ${rows.reduce((n,x)=>n+x.daily.length,0)} restaurante-dia(s). ${chartWarning}`,'warning');
+    else setStatus(`Relatório gerado: ${rows.length} ano(s) · ${rows.reduce((n,x)=>n+x.fatCovered,0)} restaurante-dia(s) com faturamento e ${rows.reduce((n,x)=>n+x.mesaCovered,0)} com mesas/tickets. Use “Ver dias da amostra” para conferir cada valor.`,'success');
+  }
+  window.renderAnaliseEvento=renderAnaliseEventoCorrigida;
+  window.__eventAnalysisRegressionTest={buildRows};
+  const style=document.createElement('style');style.textContent='.event-sample-details{min-width:230px}.event-sample-details summary{cursor:pointer;color:#0d6efd;font-weight:600}.event-sample-details[open]{min-width:min(720px,75vw)}#analiseEventosStatus{position:relative;z-index:1}';document.head.appendChild(style);
+  const button=document.querySelector('#analise-eventos button[onclick*="renderAnaliseEvento"]');
+  if(button){button.addEventListener('click',()=>{setTimeout(()=>{$('analiseEventosStatus')?.scrollIntoView({behavior:'smooth',block:'center'});},0);});}
+})();
+
+</script>
 </body></html>
